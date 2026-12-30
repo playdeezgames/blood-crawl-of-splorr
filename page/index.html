@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blood Crawl of SPLORR!!</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #050a07; color: #6f9a7a; font: 12px/1.4 monospace; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+  canvas { touch-action: none; display: block; }
+  footer { margin-top: 8px; text-align: center; max-width: 90vw; }
+  footer a { color: #d8f5dc; }
+</style>
+</head>
+<body>
+<canvas id="screen"></canvas>
+<footer>
+  Blood Crawl of SPLORR!!, a SPLORR!! game by TheGrumpyGameDev. Font m5x7 by Daniel Linssen (CC0).
+  Made in <a href="https://blood-lang.org/">Blood</a> by an AI agent (Claude Code) at the author's direction.<br>
+  <a href="https://thegrumpygamedev.itch.io/">itch.io</a> · <a href="https://opengame.io/@thegrumpygamedev">opengame.io</a> · <a href="https://playdeezgames.github.io/oeuvre-of-splorr/">more games</a>
+</footer>
+<script>
+  // Logical size matches W / H in web/main.blood. The backing store is drawn at the zoom, so lines are
+  // smooth while the bitmap text stays crisp at a whole-number scale.
+  const W = 320, H = 200;
+  const cv = document.getElementById("screen");
+  const ctx = cv.getContext("2d");
+  let zoom = 1;
+  const css = (rgb) => "#" + (rgb >>> 0).toString(16).padStart(6, "0");
+
+  // The zoom counts device pixels, so high-density screens (a TV's web view is 960x540 at 2x) get a
+  // larger whole-number scale. Room is left for the footer only while it shows.
+  const fit = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const foot = document.querySelector("footer");
+    const room = foot && foot.offsetHeight ? foot.offsetHeight + 16 : 0;
+    zoom = Math.max(1, Math.floor(Math.min(document.documentElement.clientWidth * dpr / W, (innerHeight - room) * dpr / H)));
+    cv.width = W * zoom; cv.height = H * zoom;
+    cv.style.width = W * zoom / dpr + "px"; cv.style.height = H * zoom / dpr + "px";
+    ctx.setTransform(zoom, 0, 0, zoom, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+  };
+  addEventListener("resize", fit);
+  fit();
+
+  // Bitmap font: m5x7, ASCII 32..126 in a 16x6 grid of 8x9 cells, 7 rows above the baseline.
+  const FONT_W = 8, FONT_H = 9, FONT_BASE = 7;
+  const font = new Image();
+  font.src = "font.png";
+  const fontAdvance = [];
+  const fontTinted = new Map();
+  font.onload = () => {
+    const probe = document.createElement("canvas");
+    probe.width = font.width; probe.height = font.height;
+    const pc = probe.getContext("2d");
+    pc.drawImage(font, 0, 0);
+    const px = pc.getImageData(0, 0, font.width, font.height).data;
+    for (let i = 0; i < 95; i++) {
+      const cx = (i % 16) * FONT_W, cy = Math.floor(i / 16) * FONT_H;
+      let right = -1;
+      for (let x = 0; x < FONT_W; x++)
+        for (let y = 0; y < FONT_H; y++)
+          if (px[((cy + y) * font.width + cx + x) * 4 + 3] > 0) right = Math.max(right, x);
+      fontAdvance[i] = right < 0 ? 3 : right + 2; // ink plus one pixel of spacing
+    }
+  };
+  const glyph = (ch) => { const i = ch.charCodeAt(0) - 32; return i >= 0 && i < 95 ? i : 0; };
+  const measure = (str, scale) => {
+    if (!fontAdvance.length) return str.length * 5 * scale; // before the font decodes: a fair guess
+    let w = 0;
+    for (const ch of str) w += fontAdvance[glyph(ch)] * scale;
+    return w;
+  };
+  const tintedFont = (rgb) => {
+    let c = fontTinted.get(rgb);
+    if (!c) {
+      c = document.createElement("canvas");
+      c.width = font.width; c.height = font.height;
+      const g = c.getContext("2d");
+      g.drawImage(font, 0, 0);
+      g.globalCompositeOperation = "source-in";
+      g.fillStyle = css(rgb);
+      g.fillRect(0, 0, c.width, c.height);
+      fontTinted.set(rgb, c);
+    }
+    return c;
+  };
+  const drawBitmapText = (x, y, str, rgb, scale, align) => {
+    if (!fontAdvance.length) return; // font not decoded yet
+    const width = measure(str, scale);
+    let px = Math.round(x - width * align / 2);
+    px = Math.max(1, Math.min(px, W - 1 - width)); // keep the text on screen
+    const top = Math.round(y) - FONT_BASE * scale;
+    const sheet = tintedFont(rgb);
+    for (const ch of str) {
+      const i = glyph(ch);
+      ctx.drawImage(sheet, (i % 16) * FONT_W, Math.floor(i / 16) * FONT_H, FONT_W, FONT_H,
+                    px, top, FONT_W * scale, FONT_H * scale);
+      px += fontAdvance[i] * scale;
+    }
+  };
+
+  // --- Shapes ---------------------------------------------------------------------------------
+  let ex = null, game = 0n; // the wasm exports, and the handle crawl_new gave us
+  const text = new TextDecoder();
+  const poly = (ptr, n, fill, fillAlpha, line, width) => {
+    const p = new Float32Array(ex.memory.buffer, ptr, n);
+    ctx.beginPath();
+    ctx.moveTo(p[0], p[1]);
+    for (let i = 2; i < n; i += 2) ctx.lineTo(p[i], p[i + 1]);
+    ctx.closePath();
+    if (fillAlpha > 0) { ctx.globalAlpha = fillAlpha; ctx.fillStyle = css(fill); ctx.fill(); ctx.globalAlpha = 1; }
+    if (width <= 0) return;
+    ctx.strokeStyle = css(line);
+    ctx.lineWidth = width;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+  };
+  const line = (x1, y1, x2, y2, rgb) => {
+    ctx.strokeStyle = css(rgb); ctx.lineWidth = 0.6;
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  };
+
+  // --- Sound ----------------------------------------------------------------------------------
+  // Order matches `Sound` in game/game.blood. Each is a wave and a list of [Hz, seconds]; noise is a burst.
+  const SOUNDS = [
+    { wave: "triangle", notes: [[90, 0.05]], gain: 0.08 },                             // Step
+    { wave: "square", notes: [[70, 0.06]], gain: 0.05 },                               // Bump
+    { noise: 0.09, filter: 2600, gain: 0.4 },                                          // Hit
+    { wave: "sawtooth", notes: [[180, 0.05], [110, 0.1]], gain: 0.08 },                // Hurt
+    { wave: "sawtooth", notes: [[220, 0.06], [140, 0.07], [70, 0.16]], gain: 0.08 },   // Kill
+    { wave: "triangle", notes: [[440, 0.05], [660, 0.09]], gain: 0.12 },               // Pick
+    { wave: "sine", notes: [[330, 0.07], [440, 0.07], [550, 0.1]], gain: 0.14 },       // Drink
+    { wave: "square", notes: [[784, 0.06], [1175, 0.06], [1568, 0.14]], gain: 0.05 },  // Key
+    { wave: "triangle", notes: [[196, 0.1], [147, 0.1], [98, 0.22]], gain: 0.16 },     // Stairs
+    { wave: "square", notes: [[523, 0.08], [659, 0.08], [784, 0.16]], gain: 0.05 },    // Level
+    { wave: "sawtooth", notes: [[196, 0.18], [156, 0.18], [98, 0.5]], gain: 0.08 },    // Die
+    { wave: "square", notes: [[523, 0.1], [659, 0.1], [784, 0.1], [1047, 0.35]], gain: 0.05 }, // Win
+  ];
+  let audio = null;
+  const unlock = () => {
+    if (audio) return;
+    try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; }
+  };
+  addEventListener("pointerdown", unlock);
+  addEventListener("keydown", unlock);
+  const playSound = (id) => {
+    const s = SOUNDS[id];
+    if (!audio || !s) return;
+    let t = audio.currentTime;
+    if (s.noise) {
+      const n = Math.floor(audio.sampleRate * s.noise);
+      const buf = audio.createBuffer(1, n, audio.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 3);
+      const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+      src.buffer = buf; f.type = "lowpass"; f.frequency.value = s.filter; g.gain.value = s.gain;
+      src.connect(f).connect(g).connect(audio.destination);
+      src.start(t);
+      return;
+    }
+    for (const [f, d] of s.notes) {
+      if (f > 0) {
+        const o = audio.createOscillator(), g = audio.createGain();
+        o.type = s.wave; o.frequency.value = f;
+        g.gain.setValueAtTime(s.gain || 0.08, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + d);
+        o.connect(g).connect(audio.destination);
+        o.start(t); o.stop(t + d);
+      }
+      t += d;
+    }
+  };
+
+  // --- Music ----------------------------------------------------------------------------------
+  // A slow, low 8-bar loop made in Web Audio with Bootlegger's little player: E minor leaning on the
+  // flat second. M turns it on and off (saved).
+  const MUSIC_KEY = "blood-crawl-music";
+  let musicOn = true;
+  try { musicOn = localStorage.getItem(MUSIC_KEY) !== "0"; } catch (e) {}
+  const hz = (m) => 440 * Math.pow(2, (m - 69) / 12);
+  const CHORDS = [[52, 55, 59], [52, 55, 59], [53, 57, 60], [52, 55, 59],
+                  [48, 52, 55], [50, 53, 57], [53, 57, 60], [47, 51, 54]];
+  const LEAD = [ // one MIDI note (or 0 for a rest) per quarter, 4 a bar
+    71, 0, 0, 67,  0, 0, 64, 0,  72, 0, 69, 0,  71, 0, 0, 0,
+    67, 0, 64, 0,  69, 0, 65, 0,  72, 0, 0, 69,  71, 0, 66, 0,
+  ];
+  const STEP = 60 / 76 / 4; // one sixteenth
+  let musicGain = null, musicStep = 0, musicNext = 0;
+  const tone = (wave, f, t, d, gain) => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = wave; o.frequency.value = f;
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0005, t + d);
+    o.connect(g).connect(musicGain);
+    o.start(t); o.stop(t + d + 0.02);
+  };
+  const hat = (t) => {
+    const n = Math.floor(audio.sampleRate * 0.03);
+    const buf = audio.createBuffer(1, n, audio.sampleRate), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
+    const src = audio.createBufferSource(), f = audio.createBiquadFilter(), g = audio.createGain();
+    src.buffer = buf; f.type = "highpass"; f.frequency.value = 7000; g.gain.value = 0.05;
+    src.connect(f).connect(g).connect(musicGain);
+    src.start(t);
+  };
+  const scheduleMusic = () => {
+    if (!audio || !musicOn || document.hidden) return;
+    if (!musicGain) { musicGain = audio.createGain(); musicGain.gain.value = 1; musicGain.connect(audio.destination); }
+    if (musicNext < audio.currentTime) musicNext = audio.currentTime + 0.05;
+    while (musicNext < audio.currentTime + 0.25) {
+      const t = musicNext, s = musicStep % 128, bar = s >> 4, chord = CHORDS[bar];
+      if (s % 2 === 0) tone("triangle", hz(chord[0] - 12 + ((s >> 1) % 2 ? 12 : 0)), t, STEP * 1.8, 0.09);
+      tone("square", hz(chord[s % 3] + 12), t, STEP * 0.8, 0.012);
+      if (s % 4 === 0 && LEAD[s >> 2]) tone("triangle", hz(LEAD[s >> 2]), t, STEP * 3.5, 0.05);
+      if (s % 4 === 2) hat(t);
+      musicStep++; musicNext += STEP;
+    }
+  };
+  setInterval(scheduleMusic, 60);
+  const toggleMusic = () => {
+    musicOn = !musicOn;
+    try { localStorage.setItem(MUSIC_KEY, musicOn ? "1" : "0"); } catch (e) {}
+    if (musicGain) musicGain.gain.value = musicOn ? 1 : 0;
+    if (musicOn) musicNext = 0;
+  };
+  addEventListener("keydown", (e) => {
+    if (e.code === "KeyM" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) toggleMusic();
+  });
+
+  // --- Input ----------------------------------------------------------------------------------
+  // Commands match `Command` in game/game.blood.
+  const FORWARD = 0, BACK = 1, TURN_LEFT = 2, TURN_RIGHT = 3, STRAFE_LEFT = 4, STRAFE_RIGHT = 5, ACTION = 6, ABOUT = 7, DRINK = 8;
+  const KEYS = {
+    ArrowUp: FORWARD, KeyW: FORWARD, ArrowDown: BACK, KeyS: BACK,
+    ArrowLeft: TURN_LEFT, KeyQ: TURN_LEFT, ArrowRight: TURN_RIGHT, KeyE: TURN_RIGHT,
+    KeyA: STRAFE_LEFT, KeyD: STRAFE_RIGHT, // the user's layout (December 8, 2026)
+    Space: ACTION, Enter: ACTION, NumpadEnter: ACTION,
+    KeyH: DRINK,
+    KeyI: ABOUT, // the About screen, from the title
+  };
+  // A Blood trap ends the instance for good, so say so rather than freeze.
+  let broken = false;
+  const guard = (f) => {
+    try { return f(); } catch (e) {
+      broken = true;
+      console.error(e);
+      drawBitmapText(W / 2, 100, "The game has crashed. Reload to play again.", 0xff5c5c, 1, 1);
+    }
+  };
+  const send = (cmd) => { if (game && !broken) guard(() => ex.crawl_press(game, cmd)); };
+  addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const cmd = KEYS[e.code];
+    if (cmd === undefined) return;
+    e.preventDefault();
+    if (!e.repeat || cmd <= BACK) send(cmd); // held arrows keep walking
+  });
+  // Touch or click: left quarter turns left, right quarter turns right, the middle's top half walks
+  // forward and its bottom half is the action. The top left corner, over the potion count, drinks one.
+  // The whole page listens: the margins round the canvas count as its nearest edge.
+  addEventListener("pointerdown", (e) => {
+    if (e.target.closest && e.target.closest("a, button, footer")) return;
+    e.preventDefault();
+    const r = cv.getBoundingClientRect();
+    const clamp = (v) => Math.min(1, Math.max(0, v));
+    const x = clamp((e.clientX - r.left) / r.width), y = clamp((e.clientY - r.top) / r.height);
+    // On the title, the bottom strip (under "Press Space or click to start") opens About.
+    const title = game && !broken && guard(() => ex.crawl_on_title(game));
+    if (title && y > 0.8) send(ABOUT);
+    else if (title) send(ACTION);
+    else if (x < 0.25 && y < 0.22) send(DRINK);
+    else if (x < 0.25) send(TURN_LEFT);
+    else if (x > 0.75) send(TURN_RIGHT);
+    else send(y < 0.5 ? FORWARD : ACTION);
+  });
+  // Gamepad: d-pad or left stick to walk and turn, shoulders to sidestep, A for the action, X to drink.
+  const padWas = {};
+  const pollPad = () => {
+    const now = {};
+    for (const p of (navigator.getGamepads ? navigator.getGamepads() : [])) {
+      if (!p) continue;
+      const b = (i) => p.buttons[i] && p.buttons[i].pressed;
+      const ax = p.axes[0] || 0, ay = p.axes[1] || 0;
+      if (b(0)) now[ACTION] = true;
+      if (b(2)) now[DRINK] = true;
+      if (b(12) || ay < -0.6) now[FORWARD] = true;
+      if (b(13) || ay > 0.6) now[BACK] = true;
+      if (b(14) || ax < -0.6) now[TURN_LEFT] = true;
+      if (b(15) || ax > 0.6) now[TURN_RIGHT] = true;
+      if (b(4)) now[STRAFE_LEFT] = true;
+      if (b(5)) now[STRAFE_RIGHT] = true;
+    }
+    for (const k in now) if (!padWas[k]) send(+k);
+    for (const k in padWas) delete padWas[k];
+    Object.assign(padWas, now);
+    requestAnimationFrame(pollPad);
+  };
+  requestAnimationFrame(pollPad);
+
+  // --- Start ----------------------------------------------------------------------------------
+  const env = {
+    cv_poly: poly,
+    cv_line: line,
+    cv_text: (x, y, ptr, n, rgb, scale, align) =>
+      drawBitmapText(x, y, text.decode(new Uint8Array(ex.memory.buffer, ptr, n)), rgb, scale, align),
+    cv_sound: playSound,
+  };
+  // ?seed=N plays the same dungeon again.
+  const asked = new URLSearchParams(location.search).get("seed");
+  const seed = asked !== null ? Number(asked) >>> 0 : crypto.getRandomValues(new Uint32Array(1))[0];
+  let last = 0;
+  const frame = (now) => {
+    const dt = Math.min(0.1, Math.max(0, (now - last) / 1000));
+    last = now;
+    guard(() => ex.crawl_frame(game, dt));
+    if (!broken) requestAnimationFrame(frame);
+  };
+  WebAssembly.instantiateStreaming(fetch("game.wasm"), { env }).then(({ instance }) => {
+    ex = instance.exports;
+    if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+    game = ex.crawl_new(seed);
+    // QA from the console: crawlShow(what, key), see crawl_qa_show in web/main.blood.
+    window.crawlShow = (what, key) => ex.crawl_qa_show(game, what, key ? 1 : 0);
+    requestAnimationFrame(frame);
+  });
+</script>
+</body>
+</html>

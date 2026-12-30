@@ -1,0 +1,462 @@
+/// The rules: floors, fights and the quest. Nothing here draws or touches the browser, so
+/// `blood test` can play whole runs (see game_tests.blood).
+namespace crawl.game
+
+pub const N: i64 = 13 // a floor is N by N cells; the outer ring is always wall
+pub const FLOORS: u64 = 5
+pub const POTION_HEAL: i64 = 12
+pub const FAR: u64 = 9999
+/// Seconds a run's end stays up before a key is taken, so mashing Space in a fight does not skip it.
+pub const LINGER: f32 = 0.8
+const SIGHT: u64 = 7 // monsters within this many steps come for you
+
+@derive(Copy, Eq)
+pub enum Phase { Title, About, Play, Dead, Won }
+
+@derive(Copy, Eq)
+pub enum Command { Forward, Back, TurnLeft, TurnRight, StrafeLeft, StrafeRight, Action, About, Drink }
+
+@derive(Copy, Eq)
+pub enum Kind { Rat, Blob, Ghost, Golem }
+
+@derive(Copy, Eq)
+pub enum Thing { Potion, Sword, Shield, Gold, Key }
+
+/// Order matches SOUNDS in web/index.html.
+@derive(Copy, Eq)
+pub enum Sound { Step, Bump, Hit, Hurt, Kill, Pick, Drink, Key, Stairs, Level, Die, Win }
+
+@derive(Copy)
+pub struct Mob {
+    x: i64
+    z: i64
+    kind: Kind
+    hp: i64
+    rest: bool = false // slow monsters act every second turn
+    flash: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Item { x: i64, z: i64, thing: Thing }
+
+pub struct Game {
+    phase: Phase
+    rng: std.rand.Rng
+    floor: u64
+    open: Vec<bool>
+    seen: Vec<bool>
+    mobs: Vec<Mob>
+    items: Vec<Item>
+    sx: i64 // the way down; on the last floor, the Master Tape
+    sz: i64
+    px: i64
+    pz: i64
+    facing: u64 // 0 north (-z), 1 east, 2 south, 3 west
+    hp: i64
+    max_hp: i64
+    atk: i64
+    def: i64
+    level: u64
+    xp: u64
+    gold: u64
+    potions: u64
+    has_key: bool
+    kills: u64
+    turns: u64
+    hurt: f32
+    ended: f32 // seconds since the run ended
+    msg: str
+    sounds: Vec<Sound>
+}
+
+// --- Grid -------------------------------------------------------------------------------------
+
+pub fn dir_x(d: u64) -> i64 { match d % 4 { 1 => 1, 3 => -1, _ => 0 } }
+pub fn dir_z(d: u64) -> i64 { match d % 4 { 0 => -1, 2 => 1, _ => 0 } }
+pub fn at(x: i64, z: i64) -> u64 { (z * N + x).to_u64() }
+pub fn inside(x: i64, z: i64) -> bool { x >= 0 && z >= 0 && x < N && z < N }
+pub fn is_open(g: Game, x: i64, z: i64) -> bool { inside(x, z) && g.open[at(x, z)] }
+pub fn last_floor(g: Game) -> bool { g.floor == FLOORS }
+
+pub fn mob_at(g: Game, x: i64, z: i64) -> Option<u64> {
+    for i in 0..g.mobs.len() { if g.mobs[i].x == x && g.mobs[i].z == z { return .Some(i) } }
+    .None
+}
+
+/// Steps from (x, z) to every cell; FAR where there is no way. The stairs cell is never walked
+/// through, so whatever this reaches can be had before going down.
+pub fn distances(g: Game, x: i64, z: i64) -> Vec<u64> {
+    let dist: Vec<u64> = Vec.filled((N * N).to_u64(), FAR)
+    let queue: Vec<u64> = [at(x, z)]
+    dist[at(x, z)] = 0
+    let head: u64 = 0
+    while head < queue.len() {
+        let c = queue[head].to_i64()
+        head += 1
+        let cx = c % N
+        let cz = c / N
+        if cx == g.sx && cz == g.sz { continue }
+        for d in 0..4u64 {
+            let nx = cx + dir_x(d)
+            let nz = cz + dir_z(d)
+            if is_open(g, nx, nz) && dist[at(nx, nz)] == FAR {
+                dist[at(nx, nz)] = dist[at(cx, cz)] + 1
+                queue.push(at(nx, nz))
+            }
+        }
+    }
+    dist
+}
+
+// --- Monsters ---------------------------------------------------------------------------------
+
+pub fn Kind.name(k: Kind) -> str {
+    match k { .Rat => "RAT", .Blob => "BLOB", .Ghost => "GHOST", .Golem => "GOLEM" }
+}
+pub fn Kind.max_hp(k: Kind) -> i64 { match k { .Rat => 4, .Blob => 9, .Ghost => 10, .Golem => 20 } }
+fn Kind.atk(k: Kind) -> i64 { match k { .Rat => 3, .Blob => 5, .Ghost => 7, .Golem => 11 } }
+fn Kind.xp(k: Kind) -> u64 { match k { .Rat => 2, .Blob => 4, .Ghost => 6, .Golem => 12 } }
+fn Kind.slow(k: Kind) -> bool { k is .Blob | .Golem }
+
+// --- Making a floor ---------------------------------------------------------------------------
+
+pub fn new_game(seed: u64) -> Game {
+    let g = Game {
+        phase: .Title, rng: std.rand.seeded(seed), floor: 1,
+        open: [], seen: [], mobs: [], items: [],
+        sx: 0, sz: 0, px: 1, pz: 1, facing: 1,
+        hp: 20, max_hp: 20, atk: 3, def: 0, level: 1, xp: 0, gold: 0, potions: 1,
+        has_key: false, kills: 0, turns: 0, hurt: 0.0, ended: 0.0,
+        msg: "Find the key, then the stairs.", sounds: [],
+    }
+    make_floor(mut g)
+    g
+}
+
+fn carve_maze(mut g: Game) {
+    let stack: Vec<u64> = [at(1, 1)]
+    g.open[at(1, 1)] = true
+    while stack.len() > 0 {
+        let c = stack[stack.len() - 1].to_i64()
+        let cx = c % N
+        let cz = c / N
+        let ways: Vec<u64> = []
+        for d in 0..4u64 {
+            let nx = cx + dir_x(d) * 2
+            let nz = cz + dir_z(d) * 2
+            if inside(nx, nz) && !g.open[at(nx, nz)] { ways.push(d) }
+        }
+        if ways.len() == 0 {
+            stack.truncate(stack.len() - 1)
+        } else {
+            let d = ways[g.rng.below(ways.len())]
+            g.open[at(cx + dir_x(d), cz + dir_z(d))] = true
+            g.open[at(cx + dir_x(d) * 2, cz + dir_z(d) * 2)] = true
+            stack.push(at(cx + dir_x(d) * 2, cz + dir_z(d) * 2))
+        }
+    }
+}
+
+/// Puts the next thing on a random free cell at least `min` steps from the start.
+fn free_cell(mut g: Game, dist: [u64], min: u64) -> (i64, i64) {
+    let spots: Vec<u64> = []
+    for i in 0..dist.len() {
+        let x = i.to_i64() % N
+        let z = i.to_i64() / N
+        let taken = (x == g.sx && z == g.sz) || mob_at(g, x, z).is_some() || item_at(g, x, z).is_some()
+        if dist[i] != FAR && dist[i] >= min && !taken { spots.push(i) }
+    }
+    if spots.len() == 0 { return (1, 1) }
+    let c = spots[g.rng.below(spots.len())].to_i64()
+    (c % N, c / N)
+}
+
+pub fn item_at(g: Game, x: i64, z: i64) -> Option<u64> {
+    for i in 0..g.items.len() { if g.items[i].x == x && g.items[i].z == z { return .Some(i) } }
+    .None
+}
+
+fn put_item(mut g: Game, dist: [u64], min: u64, thing: Thing) {
+    let (x, z) = free_cell(mut g, dist, min)
+    g.items.push(Item { x, z, thing })
+}
+
+fn put_mob(mut g: Game, dist: [u64], min: u64, kind: Kind) {
+    let (x, z) = free_cell(mut g, dist, min)
+    g.mobs.push(Mob { x, z, kind, hp: kind.max_hp() })
+}
+
+fn make_floor(mut g: Game) {
+    let cells = (N * N).to_u64()
+    g.open = Vec.filled(cells, false)
+    g.seen = Vec.filled(cells, false)
+    g.mobs = []
+    g.items = []
+    g.has_key = false
+    g.px = 1
+    g.pz = 1
+    g.sx = 0
+    g.sz = 0
+    carve_maze(mut g)
+    // Two small rooms and a few knocked-through walls, so it is not all dead ends.
+    for _ in 0..2u64 {
+        let rx = 3 + g.rng.below(4).to_i64() * 2
+        let rz = 3 + g.rng.below(4).to_i64() * 2
+        for z in rz - 1..rz + 2 { for x in rx - 1..rx + 2 { g.open[at(x, z)] = true } }
+    }
+    for _ in 0..24u64 {
+        let x = 1 + g.rng.below((N - 2).to_u64()).to_i64()
+        let z = 1 + g.rng.below((N - 2).to_u64()).to_i64()
+        let across = is_open(g, x - 1, z) && is_open(g, x + 1, z) && !is_open(g, x, z - 1) && !is_open(g, x, z + 1)
+        let along = is_open(g, x, z - 1) && is_open(g, x, z + 1) && !is_open(g, x - 1, z) && !is_open(g, x + 1, z)
+        if across || along { g.open[at(x, z)] = true }
+    }
+    // The way down is the cell furthest from the start.
+    let from_start = distances(g, 1, 1)
+    let best: u64 = 0
+    for i in 0..cells {
+        if from_start[i] != FAR && from_start[i] > best {
+            best = from_start[i]
+            g.sx = i.to_i64() % N
+            g.sz = i.to_i64() / N
+        }
+    }
+    let dist = distances(g, 1, 1)
+    put_item(mut g, dist, 8, .Key)
+    put_item(mut g, dist, 3, .Potion)
+    put_item(mut g, dist, 3, .Potion)
+    put_item(mut g, dist, 5, if g.floor % 2 == 1 { .Sword } else { .Shield })
+    for _ in 0..3u64 { put_item(mut g, dist, 2, .Gold) }
+    let f = g.floor
+    for i in 0..5 + f {
+        let roll = g.rng.below(4) + f
+        let kind: Kind = if roll <= 3 { .Rat } else if roll <= 5 { .Blob } else if roll <= 7 { .Ghost } else { .Golem }
+        put_mob(mut g, dist, if i == 0 { 5 } else { 4 }, kind)
+    }
+    g.facing = if is_open(g, 2, 1) { 1 } else { 2 }
+    look(mut g)
+}
+
+/// Marks what can be seen from here for the map: the cells round you and straight down each corridor.
+fn look(mut g: Game) {
+    g.seen[at(g.px, g.pz)] = true
+    for d in 0..4u64 {
+        let x = g.px + dir_x(d)
+        let z = g.pz + dir_z(d)
+        while is_open(g, x, z) {
+            g.seen[at(x, z)] = true
+            x += dir_x(d)
+            z += dir_z(d)
+        }
+    }
+}
+
+// --- Playing ----------------------------------------------------------------------------------
+
+pub fn faced(g: Game) -> (i64, i64) { (g.px + dir_x(g.facing), g.pz + dir_z(g.facing)) }
+
+pub fn xp_needed(level: u64) -> u64 { level * 8 }
+
+pub fn press(mut g: Game, c: Command) {
+    match g.phase {
+        .Title => {
+            if c is .Action { g.phase = .Play; g.sounds.push(.Stairs) }
+            if c is .About { g.phase = .About }
+        }
+        .About => if c is .Action | .About { g.phase = .Title }
+        .Dead | .Won => if c is .Action && g.ended >= LINGER {
+            let seed = g.rng.next()
+            g = new_game(seed)
+        }
+        .Play => play(mut g, c)
+    }
+}
+
+fn play(mut g: Game, c: Command) {
+    match c {
+        .TurnLeft => g.facing = (g.facing + 3) % 4
+        .TurnRight => g.facing = (g.facing + 1) % 4
+        .Forward => step(mut g, g.facing, true)
+        .Back => step(mut g, g.facing + 2, false)
+        .StrafeLeft => step(mut g, g.facing + 3, false)
+        .StrafeRight => step(mut g, g.facing + 1, false)
+        .Action => {
+            let (x, z) = faced(g)
+            if mob_at(g, x, z) is .Some(i) {
+                attack(mut g, i)
+                end_turn(mut g)
+            } else if x == g.sx && z == g.sz {
+                step(mut g, g.facing, true)
+            } else if g.potions > 0 && g.hp < g.max_hp {
+                drink(mut g)
+            } else {
+                g.msg = "You wait."
+                end_turn(mut g)
+            }
+        }
+        .Drink => drink(mut g)
+        .About => {}
+    }
+}
+
+fn drink(mut g: Game) {
+    if g.potions == 0 { g.msg = "No potions left."; g.sounds.push(.Bump); return }
+    if g.hp >= g.max_hp { g.msg = "You are not hurt."; g.sounds.push(.Bump); return }
+    g.potions -= 1
+    g.hp = std.num.min(g.hp + POTION_HEAL, g.max_hp)
+    g.msg = "You drink a potion."
+    g.sounds.push(.Drink)
+    end_turn(mut g)
+}
+
+/// Walking forward into a monster hits it; stepping back or sideways into one is just blocked.
+fn step(mut g: Game, d: u64, fights: bool) {
+    let x = g.px + dir_x(d)
+    let z = g.pz + dir_z(d)
+    if !is_open(g, x, z) { g.sounds.push(.Bump); return }
+    if mob_at(g, x, z) is .Some(i) {
+        if !fights { g.msg = "Something is in the way."; g.sounds.push(.Bump); return }
+        attack(mut g, i)
+        end_turn(mut g)
+        return
+    }
+    if x == g.sx && z == g.sz {
+        if !g.has_key {
+            g.msg = if last_floor(g) { "The tape is chained up. Find the key." } else { "The grate is locked. Find the key." }
+            g.sounds.push(.Bump)
+            return
+        }
+        if last_floor(g) {
+            g.px = x
+            g.pz = z
+            g.phase = .Won
+            g.sounds.push(.Win)
+            return
+        }
+        g.floor += 1
+        make_floor(mut g)
+        g.msg = if last_floor(g) { "The Master Tape is on this floor." } else { "Floor ${g.floor}. It smells worse." }
+        g.sounds.push(.Stairs)
+        return
+    }
+    g.px = x
+    g.pz = z
+    g.msg = ""
+    g.sounds.push(.Step)
+    if item_at(g, x, z) is .Some(i) { pick_up(mut g, i) }
+    look(mut g)
+    end_turn(mut g)
+}
+
+fn pick_up(mut g: Game, i: u64) {
+    let thing = g.items[i].thing
+    let end = g.items.len() - 1
+    g.items[i] = g.items[end]
+    g.items.truncate(end)
+    g.sounds.push(if thing is .Key { .Key } else { .Pick })
+    match thing {
+        .Potion => { g.potions += 1; g.msg = "A potion." }
+        .Sword => { g.atk += 2; g.msg = "A sharper sword. Attack +2." }
+        .Shield => { g.def += 1; g.msg = "A thicker shield. Defence +1." }
+        .Gold => {
+            let n = 5 + g.rng.below(10) * g.floor
+            g.gold += n
+            g.msg = "$n gold."
+        }
+        .Key => { g.has_key = true; g.msg = "The key!" }
+    }
+}
+
+fn attack(mut g: Game, i: u64) {
+    let hit = g.atk + g.rng.below(3).to_i64()
+    let kind = g.mobs[i].kind
+    let name = kind.name()
+    g.mobs[i].hp -= hit
+    g.mobs[i].flash = 1.0
+    if g.mobs[i].hp > 0 {
+        g.msg = "You hit the $name for $hit."
+        g.sounds.push(.Hit)
+        return
+    }
+    let end = g.mobs.len() - 1
+    g.mobs[i] = g.mobs[end]
+    g.mobs.truncate(end)
+    g.kills += 1
+    g.xp += kind.xp()
+    g.msg = "The $name is dead."
+    g.sounds.push(.Kill)
+    if g.xp >= xp_needed(g.level) {
+        g.xp -= xp_needed(g.level)
+        g.level += 1
+        g.max_hp += 4
+        g.hp = std.num.min(g.hp + 4, g.max_hp)
+        g.atk += 1
+        g.msg = "The $name is dead. Level ${g.level}!"
+        g.sounds.push(.Level)
+    }
+}
+
+fn end_turn(mut g: Game) {
+    g.turns += 1
+    let dist = distances(g, g.px, g.pz)
+    for i in 0..g.mobs.len() {
+        let m = g.mobs[i]
+        if m.kind.slow() {
+            g.mobs[i].rest = !m.rest
+            if m.rest { continue }
+        }
+        let here = dist[at(m.x, m.z)]
+        if here == 1 {
+            bite(mut g, m.kind)
+            if g.phase is .Dead { return }
+        } else if here <= SIGHT {
+            for d in 0..4u64 {
+                let nx = m.x + dir_x(d)
+                let nz = m.z + dir_z(d)
+                let stairs = nx == g.sx && nz == g.sz
+                if is_open(g, nx, nz) && !stairs && dist[at(nx, nz)] < here && mob_at(g, nx, nz).is_none() {
+                    g.mobs[i].x = nx
+                    g.mobs[i].z = nz
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn bite(mut g: Game, kind: Kind) {
+    let hit = std.num.max(kind.atk() + g.rng.below(3).to_i64() - g.def, 1)
+    g.hp = std.num.max(g.hp - hit, 0)
+    g.hurt = 1.0
+    let name = kind.name()
+    if !g.msg.is_empty() { g.msg.push(" ") }
+    g.msg.push("The $name hits you for $hit.")
+    g.sounds.push(.Hurt)
+    if g.hp == 0 {
+        g.phase = .Dead
+        g.msg = "Killed by a $name on floor ${g.floor}."
+        g.sounds.push(.Die)
+    }
+}
+
+/// Time passing only fades the flashes: the dungeon waits for you.
+pub fn fade(mut g: Game, dt: f32) {
+    if g.phase is .Dead | .Won { g.ended += dt }
+    g.hurt = std.f32.max(g.hurt - dt * 3.0, 0.0)
+    for i in 0..g.mobs.len() { g.mobs[i].flash = std.f32.max(g.mobs[i].flash - dt * 4.0, 0.0) }
+}
+
+/// The bottom line: what is in front of you and what Space does about it.
+pub fn hint(g: Game) -> str {
+    let (x, z) = faced(g)
+    if mob_at(g, x, z) is .Some(i) {
+        let m = g.mobs[i]
+        return "${m.kind.name()} ${m.hp}/${m.kind.max_hp()}: Space to hit it"
+    }
+    if x == g.sx && z == g.sz {
+        if last_floor(g) { return if g.has_key { "THE MASTER TAPE: Space to take it" } else { "THE MASTER TAPE, chained up: needs the key" } }
+        return if g.has_key { "Stairs down: Space to go" } else { "Stairs down, locked: needs the key" }
+    }
+    if g.potions > 0 && g.hp * 2 <= g.max_hp { return "Space: drink a potion" }
+    ""
+}

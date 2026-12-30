@@ -1,0 +1,508 @@
+/// The browser layer: Bootlegger's wireframe look (near-black faces, thin bright outlines, m5x7 text)
+/// and the exports page/index.html calls. The rules live in crawl.game.
+namespace crawl.web
+
+/// Supplied by page/index.html. Coordinates are logical pixels, y down; colours are 0xRRGGBB.
+pub extern service Canvas {
+    /// A polygon of x, y pairs. alpha 0 leaves it hollow; width 0 leaves it without an outline.
+    fn poly(pts: [f32], fill: u32, alpha: f32, line: u32, width: f32) = "cv_poly"
+    fn line(x1: f32, y1: f32, x2: f32, y2: f32, rgb: u32) = "cv_line"
+    /// y is the baseline. align: 0 left, 1 centred on x, 2 right.
+    fn text(x: f32, y: f32, s: [u8], rgb: u32, scale: u32, align: u32) = "cv_text"
+    fn sound(id: u32) = "cv_sound"
+}
+
+const W: f32 = 320.0
+const H: f32 = 200.0
+const HORIZON: f32 = 94.0
+const FOCAL: f32 = 200.0 // about 77 degrees across
+const PITCH: f32 = 0.28 // radians, looking a little down
+const NEAR: f32 = 0.05
+const EYE: f32 = 0.88
+const BACK: f32 = 0.42 // the camera stands behind the centre of the player's cell, still inside it
+const WALL_H: f32 = 1.6
+const DEPTH: f32 = 8.5 // cells drawn
+
+// Bootlegger's palette, and one red.
+const BG: u32 = 0x050a07
+const FLOOR_LINE: u32 = 0x1c4a2e
+const COURSE: u32 = 0x12301e
+const WALL_LINE: u32 = 0x3fa866
+const CYAN: u32 = 0x5ac8fa
+const AMBER: u32 = 0xf2c14e
+const PINK: u32 = 0xe86fd0
+const ORANGE: u32 = 0xff8a5c
+const VIOLET: u32 = 0xc8a2ff
+const RED: u32 = 0xff5c5c
+const TEXT: u32 = 0xd8f5dc
+const DIM: u32 = 0x6f9a7a
+const HILITE: u32 = 0xffffff
+
+@derive(Copy)
+pub struct V3 { x: f32, y: f32, z: f32 }
+
+@derive(Copy)
+pub struct Cam { x: f32, z: f32, sin: f32, cos: f32, psin: f32, pcos: f32 }
+
+/// The game and the camera easing after the player.
+pub struct View {
+    game: crawl.game.Game
+    x: f32
+    z: f32
+    yaw: f32 // quarter turns, 0 north, 1 east
+    floor: u64
+    anim: f32
+}
+
+fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+// --- Camera and projection --------------------------------------------------------------------
+
+fn make_cam(v: View) -> Cam {
+    let (sin, cos) = std.f32.sin_cos(v.yaw * std.f32.PI / 2.0)
+    let (psin, pcos) = std.f32.sin_cos(PITCH)
+    Cam { x: v.x + 0.5 - sin * BACK, z: v.z + 0.5 + cos * BACK, sin, cos, psin, pcos }
+}
+
+/// World to camera: x right, y up, z ahead.
+fn to_cam(c: Cam, p: V3) -> V3 {
+    let dx = p.x - c.x
+    let dy = p.y - EYE
+    let dz = p.z - c.z
+    let ahead = dx * c.sin - dz * c.cos
+    v3(dx * c.cos + dz * c.sin, dy * c.pcos + ahead * c.psin, ahead * c.pcos - dy * c.psin)
+}
+
+fn lerp(a: V3, b: V3, t: f32) -> V3 { v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) }
+
+/// Outlines dim with distance, so a long corridor reads as deep.
+fn shade(rgb: u32, z: f32) -> u32 {
+    let k = std.f32.clamp(1.15 - z / 9.0, 0.22, 1.0)
+    fade(rgb, k, 16) | fade(rgb, k, 8) | fade(rgb, k, 0)
+}
+
+/// One colour channel, k of the way from the background to rgb.
+fn fade(rgb: u32, k: f32, shift: u32) -> u32 {
+    let to = ((rgb >> shift) & 255).to_f32()
+    let from = ((BG >> shift) & 255).to_f32()
+    (from + (to - from) * k).to_u32() << shift
+}
+
+/// Draws a camera-space polygon of up to 8 points, clipped to the near plane.
+fn cam_poly(pts: [V3], fill: u32, alpha: f32, rgb: u32) needs { Canvas } {
+    let flat: [f32; 32] = [0.0; 32]
+    let n: u64 = 0
+    let far: f32 = 0.0
+    for i in 0..pts.len {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len]
+        far += a.z / pts.len.to_f32()
+        if a.z >= NEAR { put(mut flat, mut n, a) }
+        if (a.z >= NEAR) != (b.z >= NEAR) { put(mut flat, mut n, lerp(a, b, (NEAR - a.z) / (b.z - a.z))) }
+    }
+    if n >= 3 { Canvas.poly(flat[0..n * 2], fill, alpha, shade(rgb, far), 0.8) }
+}
+
+fn put(mut flat: [f32; 32], mut n: u64, p: V3) {
+    flat[n * 2] = W / 2.0 + p.x / p.z * FOCAL
+    flat[n * 2 + 1] = HORIZON - p.y / p.z * FOCAL
+    n += 1
+}
+
+fn quad(c: Cam, p: V3, q: V3, r: V3, s: V3, fill: u32, alpha: f32, rgb: u32) needs { Canvas } {
+    let pts: [V3; 4] = [to_cam(c, p), to_cam(c, q), to_cam(c, r), to_cam(c, s)]
+    cam_poly(pts, fill, alpha, rgb)
+}
+
+fn world_line(c: Cam, a: V3, b: V3, rgb: u32) needs { Canvas } {
+    let p = to_cam(c, a)
+    let q = to_cam(c, b)
+    if p.z < NEAR && q.z < NEAR { return }
+    if p.z < NEAR { p = lerp(p, q, (NEAR - p.z) / (q.z - p.z)) }
+    if q.z < NEAR { q = lerp(q, p, (NEAR - q.z) / (p.z - q.z)) }
+    Canvas.line(W / 2.0 + p.x / p.z * FOCAL, HORIZON - p.y / p.z * FOCAL,
+        W / 2.0 + q.x / q.z * FOCAL, HORIZON - q.y / q.z * FOCAL, shade(rgb, (p.z + q.z) / 2.0))
+}
+
+// --- Shapes -----------------------------------------------------------------------------------
+
+/// A square block standing at (x, z) and turned by yaw (radians), w0 across at height y0 and w1 at y1;
+/// d stretches it front to back. Only the faces towards the camera are drawn, each hiding what is behind.
+@derive(Copy)
+pub struct Block { x: f32, z: f32, y0: f32, y1: f32, w0: f32, w1: f32, yaw: f32 = 0.0, d: f32 = 1.0 }
+
+fn block(c: Cam, b: Block, fill: u32, rgb: u32) needs { Canvas } {
+    let (s, k) = std.f32.sin_cos(b.yaw)
+    let p: [V3; 8] = [v3(0.0, 0.0, 0.0); 8]
+    let mid = to_cam(c, v3(b.x, (b.y0 + b.y1) / 2.0, b.z))
+    for i in 0..8u64 {
+        let top = i >= 4
+        let half = (if top { b.w1 } else { b.w0 }) / 2.0
+        let ax = if i % 4 == 1 || i % 4 == 2 { half } else { -half }
+        let az = (if i % 4 >= 2 { half } else { -half }) * b.d
+        p[i] = to_cam(c, v3(b.x + ax * k - az * s, if top { b.y1 } else { b.y0 }, b.z + ax * s + az * k))
+    }
+    let faces: [[u64; 4]; 6] = [[0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]
+    for i in 0..6u64 {
+        let q: [V3; 4] = [p[faces[i][0]], p[faces[i][1]], p[faces[i][2]], p[faces[i][3]]]
+        let fx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4.0
+        let fy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4.0
+        let fz = (q[0].z + q[1].z + q[2].z + q[3].z) / 4.0
+        if (fx - mid.x) * fx + (fy - mid.y) * fy + (fz - mid.z) * fz < 0.0 { cam_poly(q, fill, 1.0, rgb) }
+    }
+}
+
+/// Two square eyes on the side of (x, z) that faces the camera, `out` from its middle.
+fn eyes(c: Cam, x: f32, z: f32, y: f32, out: f32, gap: f32, size: f32, rgb: u32) needs { Canvas } {
+    let m = to_cam(c, v3(x, y, z))
+    let len = std.f32.max(std.f32.hypot(m.x, m.z), 0.01)
+    let ex = m.x - m.x / len * out
+    let ez = m.z - m.z / len * out
+    for i in 0..2u64 {
+        let l = ex + (if i == 0 { -gap } else { gap }) - size / 2.0
+        let pts: [V3; 4] = [v3(l, m.y, ez), v3(l + size, m.y, ez), v3(l + size, m.y + size, ez), v3(l, m.y + size, ez)]
+        cam_poly(pts, rgb, 0.9, rgb)
+    }
+}
+
+// --- The scene --------------------------------------------------------------------------------
+
+fn draw_scene(v: View) needs { Canvas } {
+    let c = make_cam(v)
+    // Cells far to near. All are the same size, so the nearer centre is never behind the further one,
+    // and each cell's own back walls come before what stands in it.
+    let order: Vec<(f32, u64)> = []
+    for i in 0..v.game.open.len() {
+        if !v.game.open[i] { continue }
+        let x = (i.to_i64() % crawl.game.N).to_f32() + 0.5
+        let z = (i.to_i64() / crawl.game.N).to_f32() + 0.5
+        let d = std.f32.hypot(x - c.x, z - c.z)
+        let ahead = (x - c.x) * c.sin - (z - c.z) * c.cos
+        if d < DEPTH && ahead > -0.8 { order.push((d, i)) }
+    }
+    order.sort_by { (a: (f32, u64), b: (f32, u64)) -> std.Ordering =>
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+    }
+    for o in order { draw_cell(v, c, o.1.to_i64() % crawl.game.N, o.1.to_i64() / crawl.game.N) }
+}
+
+fn draw_cell(v: View, c: Cam, cx: i64, cz: i64) needs { Canvas } {
+    let g = v.game
+    let x = cx.to_f32()
+    let z = cz.to_f32()
+    let stairs = cx == g.sx && cz == g.sz
+    if !(stairs && !crawl.game.last_floor(g)) {
+        quad(c, v3(x, 0.0, z), v3(x + 1.0, 0.0, z), v3(x + 1.0, 0.0, z + 1.0), v3(x, 0.0, z + 1.0), BG, 1.0, FLOOR_LINE)
+    }
+    // Walls are one-sided: only the ones facing the camera.
+    if !crawl.game.is_open(g, cx, cz - 1) && c.z > z { wall(c, x, z, x + 1.0, z) }
+    if !crawl.game.is_open(g, cx, cz + 1) && c.z < z + 1.0 { wall(c, x, z + 1.0, x + 1.0, z + 1.0) }
+    if !crawl.game.is_open(g, cx - 1, cz) && c.x > x { wall(c, x, z, x, z + 1.0) }
+    if !crawl.game.is_open(g, cx + 1, cz) && c.x < x + 1.0 { wall(c, x + 1.0, z, x + 1.0, z + 1.0) }
+    if stairs {
+        if g.phase is .Won {} else if crawl.game.last_floor(g) { draw_tape(v, c, x + 0.5, z + 0.5) } else { draw_stairs(v, c, x, z) }
+    }
+    if crawl.game.item_at(g, cx, cz) is .Some(i) { draw_item(v, c, g.items[i].thing, x + 0.5, z + 0.5) }
+    if crawl.game.mob_at(g, cx, cz) is .Some(i) { draw_mob(v, c, g.mobs[i], x + 0.5, z + 0.5) }
+}
+
+fn wall(c: Cam, x0: f32, z0: f32, x1: f32, z1: f32) needs { Canvas } {
+    quad(c, v3(x0, 0.0, z0), v3(x1, 0.0, z1), v3(x1, WALL_H, z1), v3(x0, WALL_H, z0), BG, 1.0, WALL_LINE)
+    // Faint courses, so a wall straight ahead is not just black.
+    for y in [0.4f32, 0.8, 1.2] { world_line(c, v3(x0, y, z0), v3(x1, y, z1), COURSE) }
+}
+
+/// A stairwell: square steps going down into the floor, with an amber grate over it until the key.
+fn draw_stairs(v: View, c: Cam, x: f32, z: f32) needs { Canvas } {
+    for i in 0..5u64 {
+        let k = i.to_f32()
+        let a = 0.08 + k * 0.07
+        let y = -k * 0.1
+        quad(c, v3(x + a, y, z + a), v3(x + 1.0 - a, y, z + a), v3(x + 1.0 - a, y, z + 1.0 - a), v3(x + a, y, z + 1.0 - a), BG, 1.0, PINK)
+    }
+    if v.game.has_key { return }
+    for i in 0..5u64 {
+        let t = 0.1 + i.to_f32() * 0.2
+        world_line(c, v3(x + t, 0.02, z + 0.08), v3(x + t, 0.02, z + 0.92), AMBER)
+        world_line(c, v3(x + 0.08, 0.02, z + t), v3(x + 0.92, 0.02, z + t), AMBER)
+    }
+}
+
+/// The quest: the Master Tape on a plinth, in Bootlegger's master orange.
+fn draw_tape(v: View, c: Cam, x: f32, z: f32) needs { Canvas } {
+    block(c, Block { x, z, y0: 0.0, y1: 0.45, w0: 0.5, w1: 0.4 }, BG, CYAN)
+    let y = 0.55 + std.f32.sin(v.anim * 2.0) * 0.03
+    block(c, Block { x, z, y0: y, y1: y + 0.2, w0: 0.36, w1: 0.36, yaw: v.anim, d: 0.25 }, 0x4a2418, ORANGE)
+    if !v.game.has_key { block(c, Block { x, z, y0: 0.47, y1: 0.5, w0: 0.6, w1: 0.6, yaw: 0.8 }, BG, AMBER) }
+}
+
+fn draw_item(v: View, c: Cam, thing: crawl.game.Thing, x: f32, z: f32) needs { Canvas } {
+    let yaw = v.anim * 1.2
+    match thing {
+        .Potion => {
+            block(c, Block { x, z, y0: 0.0, y1: 0.16, w0: 0.2, w1: 0.16, yaw }, 0x1d4a5e, CYAN)
+            block(c, Block { x, z, y0: 0.16, y1: 0.26, w0: 0.07, w1: 0.07, yaw }, BG, CYAN)
+        }
+        .Sword => {
+            block(c, Block { x, z, y0: 0.1, y1: 0.2, w0: 0.04, w1: 0.05, yaw }, BG, AMBER)
+            block(c, Block { x, z, y0: 0.2, y1: 0.24, w0: 0.22, w1: 0.22, yaw, d: 0.25 }, BG, AMBER)
+            block(c, Block { x, z, y0: 0.24, y1: 0.68, w0: 0.08, w1: 0.01, yaw, d: 0.4 }, BG, HILITE)
+        }
+        .Shield => {
+            block(c, Block { x, z, y0: 0.1, y1: 0.28, w0: 0.08, w1: 0.32, yaw, d: 0.25 }, BG, HILITE)
+            block(c, Block { x, z, y0: 0.28, y1: 0.46, w0: 0.32, w1: 0.32, yaw, d: 0.25 }, BG, HILITE)
+        }
+        .Gold => {
+            block(c, Block { x: x - 0.1, z, y0: 0.0, y1: 0.06, w0: 0.16, w1: 0.12, yaw: 0.3 }, 0x4a3c18, AMBER)
+            block(c, Block { x: x + 0.09, z: z + 0.04, y0: 0.0, y1: 0.06, w0: 0.16, w1: 0.12, yaw: 1.0 }, 0x4a3c18, AMBER)
+            block(c, Block { x, z, y0: 0.06, y1: 0.12, w0: 0.16, w1: 0.12, yaw: 0.7 }, 0x4a3c18, AMBER)
+        }
+        .Key => {
+            let y = 0.3 + std.f32.sin(v.anim * 3.0) * 0.04
+            block(c, Block { x, z, y0: y, y1: y + 0.26, w0: 0.05, w1: 0.05, yaw }, 0x4a3c18, AMBER)
+            block(c, Block { x, z, y0: y + 0.26, y1: y + 0.44, w0: 0.18, w1: 0.18, yaw, d: 0.3 }, 0x4a3c18, AMBER)
+            block(c, Block { x, z, y0: y, y1: y + 0.08, w0: 0.16, w1: 0.16, yaw, d: 0.3 }, 0x4a3c18, AMBER)
+        }
+    }
+}
+
+fn draw_mob(v: View, c: Cam, m: crawl.game.Mob, x: f32, z: f32) needs { Canvas } {
+    // Turned to face the camera, so the flat fronts read.
+    let yaw = std.f32.atan2(z - c.z, x - c.x) - std.f32.PI / 2.0
+    let hit = m.flash > 0.0
+    let beat = std.f32.sin(v.anim * 4.0 + x * 2.0 + z * 3.0)
+    // Towards the camera, for parts that sit in front.
+    let len = std.f32.max(std.f32.hypot(c.x - x, c.z - z), 0.01)
+    let fx = (c.x - x) / len
+    let fz = (c.z - z) / len
+    match m.kind {
+        .Rat => {
+            let rgb = if hit { HILITE } else { AMBER }
+            block(c, Block { x, z, y0: 0.03, y1: 0.24, w0: 0.3, w1: 0.2, yaw, d: 1.5 }, BG, rgb)
+            let hx = x + fx * 0.27
+            let hz = z + fz * 0.27
+            let y = 0.08 + beat * 0.015
+            for s in 0..2u64 {
+                let o: f32 = if s == 0 { -0.07 } else { 0.07 }
+                block(c, Block { x: hx - fz * o, z: hz + fx * o, y0: y + 0.13, y1: y + 0.22, w0: 0.07, w1: 0.03, yaw }, BG, rgb)
+            }
+            block(c, Block { x: hx, z: hz, y0: y, y1: y + 0.14, w0: 0.16, w1: 0.14, yaw }, BG, rgb)
+            eyes(c, hx, hz, y + 0.08, 0.1, 0.035, 0.025, RED)
+        }
+        .Blob => {
+            let rgb = if hit { HILITE } else { PINK }
+            let fat = 0.56 + beat * 0.05
+            let tall = 0.5 - beat * 0.06
+            block(c, Block { x, z, y0: 0.0, y1: tall * 0.45, w0: 0.42, w1: fat, yaw }, 0x26122a, rgb)
+            block(c, Block { x, z, y0: tall * 0.45, y1: tall, w0: fat, w1: 0.2, yaw }, 0x26122a, rgb)
+            eyes(c, x, z, tall * 0.62, 0.28, 0.08, 0.06, HILITE)
+        }
+        .Ghost => {
+            let rgb = if hit { HILITE } else { VIOLET }
+            let y = 0.18 + beat * 0.05
+            block(c, Block { x, z, y0: y, y1: y + 0.6, w0: 0.5, w1: 0.34, yaw }, BG, rgb)
+            block(c, Block { x, z, y0: y + 0.6, y1: y + 0.8, w0: 0.34, w1: 0.1, yaw }, BG, rgb)
+            eyes(c, x, z, y + 0.5, 0.24, 0.07, 0.06, CYAN)
+        }
+        .Golem => {
+            let rgb = if hit { HILITE } else { RED }
+            for s in 0..2u64 {
+                let o: f32 = if s == 0 { -0.15 } else { 0.15 }
+                block(c, Block { x: x - fz * o, z: z + fx * o, y0: 0.0, y1: 0.28, w0: 0.2, w1: 0.2, yaw }, BG, rgb)
+            }
+            block(c, Block { x, z, y0: 0.28, y1: 0.76, w0: 0.46, w1: 0.62, yaw, d: 0.6 }, BG, rgb)
+            block(c, Block { x, z, y0: 0.76, y1: 0.97, w0: 0.24, w1: 0.2, yaw }, BG, rgb)
+            for s in 0..2u64 {
+                let o: f32 = if s == 0 { -0.4 } else { 0.4 }
+                let y = 0.2 + (if s == 0 { beat } else { -beat }) * 0.04
+                block(c, Block { x: x - fz * o + fx * 0.05, z: z + fx * o + fz * 0.05, y0: y, y1: y + 0.5, w0: 0.2, w1: 0.16, yaw }, BG, rgb)
+            }
+            eyes(c, x, z, 0.85, 0.16, 0.055, 0.045, AMBER)
+        }
+    }
+}
+
+// --- Text and map -----------------------------------------------------------------------------
+
+fn text(x: f32, y: f32, s: str, rgb: u32) needs { Canvas } { Canvas.text(x, y, s, rgb, 1, 0) }
+fn centred(y: f32, s: str, rgb: u32) needs { Canvas } { Canvas.text(W / 2.0, y, s, rgb, 1, 1) }
+
+fn rect(x: f32, y: f32, w: f32, h: f32, rgb: u32, alpha: f32) needs { Canvas } {
+    let p: [f32; 8] = [x, y, x + w, y, x + w, y + h, x, y + h]
+    Canvas.poly(p, rgb, alpha, rgb, 0.0)
+}
+
+fn draw_map(v: View) needs { Canvas } {
+    let g = v.game
+    let s: f32 = 3.0
+    let left = W - 5.0 - s * crawl.game.N.to_f32()
+    let top: f32 = 5.0
+    rect(left - 1.0, top - 1.0, s * crawl.game.N.to_f32() + 2.0, s * crawl.game.N.to_f32() + 2.0, BG, 0.85)
+    for i in 0..g.seen.len() {
+        if !g.seen[i] { continue }
+        let cx = i.to_i64() % crawl.game.N
+        let cz = i.to_i64() / crawl.game.N
+        let rgb = if cx == g.sx && cz == g.sz { PINK } else if crawl.game.item_at(g, cx, cz).is_some() { AMBER } else { FLOOR_LINE }
+        rect(left + cx.to_f32() * s, top + cz.to_f32() * s, s, s, rgb, 1.0)
+    }
+    // The player: an arrow head pointing the way they face.
+    let mx = left + (g.px.to_f32() + 0.5) * s
+    let my = top + (g.pz.to_f32() + 0.5) * s
+    let dx = crawl.game.dir_x(g.facing).to_f32()
+    let dz = crawl.game.dir_z(g.facing).to_f32()
+    let p: [f32; 6] = [mx + dx * 2.6, my + dz * 2.6, mx - dx * 1.8 - dz * 2.0, my - dz * 1.8 + dx * 2.0, mx - dx * 1.8 + dz * 2.0, my - dz * 1.8 - dx * 2.0]
+    Canvas.poly(p, HILITE, 1.0, HILITE, 0.0)
+}
+
+fn draw_hud(v: View) needs { Canvas } {
+    let g = v.game
+    match g.phase {
+        .Title => {
+            rect(0.0, 40.0, W, 140.0, BG, 0.85)
+            Canvas.text(W / 2.0, 60.0, "BLOOD CRAWL OF SPLORR!!", HILITE, 2, 1)
+            centred(76.0, "The Master Tape is five floors down.", TEXT)
+            centred(88.0, "Each floor is locked. Find its key. Do not die.", TEXT)
+            centred(102.0, "W/S or Up/Down: walk   Q/E or Left/Right: turn", DIM)
+            centred(112.0, "A/D: sidestep   Space: fight, go down, wait   H: potion", DIM)
+            centred(122.0, "Mouse: click sides to turn, top to walk, bottom to use", DIM)
+            centred(132.0, "M: music on/off   I: about", DIM)
+            centred(154.0, "Press Space or click to start", HILITE)
+            centred(170.0, "About: press I or click here", DIM)
+            return
+        }
+        .About => {
+            rect(0.0, 30.0, W, 146.0, BG, 0.85)
+            Canvas.text(W / 2.0, 48.0, "ABOUT", HILITE, 2, 1)
+            centred(66.0, "Blood Crawl of SPLORR!!", TEXT)
+            centred(78.0, "A SPLORR!! game by TheGrumpyGameDev.", TEXT)
+            centred(94.0, "Made in the Blood language by an AI agent", DIM)
+            centred(104.0, "(Claude Code) at the author's direction.", DIM)
+            centred(118.0, "Font: m5x7 by Daniel Linssen (CC0).", DIM)
+            centred(128.0, "Music and sounds made in Web Audio.", DIM)
+            centred(162.0, "Press Space or click to go back", HILITE)
+            return
+        }
+        _ => {}
+    }
+    if g.hurt > 0.0 { rect(0.0, 0.0, W, H, RED, g.hurt * 0.3) }
+    let low = g.hp * 3 <= g.max_hp
+    text(4.0, 10.0, "HP ${g.hp}/${g.max_hp}", if low { RED } else { TEXT })
+    text(4.0, 20.0, "ATK ${g.atk}  DEF ${g.def}", DIM)
+    text(4.0, 30.0, "POTIONS ${g.potions}", if g.potions > 0 { CYAN } else { DIM })
+    if g.has_key { text(4.0, 40.0, "KEY", AMBER) }
+    centred(10.0, "FLOOR ${g.floor}/${crawl.game.FLOORS}   LEVEL ${g.level}   ${g.gold} GOLD", TEXT)
+    draw_map(v)
+    if g.phase is .Dead | .Won {
+        rect(0.0, 56.0, W, 76.0, BG, 0.85)
+        let won = g.phase is .Won
+        Canvas.text(W / 2.0, 78.0, if won { "THE MASTER TAPE IS YOURS" } else { "YOU DIED" }, if won { ORANGE } else { RED }, 2, 1)
+        centred(94.0, if won { "Now it has to be rewound." } else { g.msg }, TEXT)
+        centred(106.0, "Level ${g.level}   ${g.kills} killed   ${g.gold} gold   ${g.turns} turns", DIM)
+        centred(124.0, "Press Space or click", HILITE)
+        return
+    }
+    let hint = crawl.game.hint(g)
+    let lines: f32 = if g.msg.is_empty() { 0.0 } else { 1.0 }
+    if !hint.is_empty() { lines += 1.0 }
+    rect(0.0, H - lines * 11.0 - 3.0, W, lines * 11.0 + 3.0, BG, 0.8)
+    if !g.msg.is_empty() { centred(if hint.is_empty() { H - 5.0 } else { H - 16.0 }, g.msg, HILITE) }
+    centred(H - 5.0, hint, DIM)
+}
+
+// --- Easing and exports -----------------------------------------------------------------------
+
+fn toward(from: f32, to: f32, by: f32) -> f32 {
+    if from < to { std.f32.min(from + by, to) } else { std.f32.max(from - by, to) }
+}
+
+fn snap(mut v: View) {
+    v.x = v.game.px.to_f32()
+    v.z = v.game.pz.to_f32()
+    v.yaw = v.game.facing.to_f32()
+    v.floor = v.game.floor
+}
+
+fn ease(mut v: View, dt: f32) {
+    if v.floor != v.game.floor { snap(mut v) }
+    v.x = toward(v.x, v.game.px.to_f32(), dt * 8.0)
+    v.z = toward(v.z, v.game.pz.to_f32(), dt * 8.0)
+    // The short way round between north (0) and west (3).
+    let to = v.game.facing.to_f32()
+    if to - v.yaw > 2.0 { v.yaw += 4.0 }
+    if v.yaw - to > 2.0 { v.yaw -= 4.0 }
+    v.yaw = toward(v.yaw, to, dt * 8.0)
+}
+
+@export("crawl_new")
+pub fn crawl_new(seed: u32) -> u64 {
+    let v = View { game: crawl.game.new_game(seed.to_u64()), x: 0.0, z: 0.0, yaw: 0.0, floor: 0, anim: 0.0 }
+    match std.hot.try_box_new<View>(move v) { .Ok(h) => h, .Err(_) => 0 }
+}
+
+/// cmd is a crawl.game.Command in declaration order.
+@export("crawl_press")
+pub fn crawl_press(h: u64, cmd: u32) {
+    let c: crawl.game.Command = match cmd {
+        0 => .Forward, 1 => .Back, 2 => .TurnLeft, 3 => .TurnRight, 4 => .StrafeLeft,
+        5 => .StrafeRight, 6 => .Action, 7 => .About, 8 => .Drink, _ => { return }
+    }
+    let .Some(v) = std.hot.try_box_take<View>(h) else { return }
+    // Finish the last step's glide first, so a quick step round a corner never cuts through the wall.
+    snap(mut v)
+    crawl.game.press(mut v.game, c)
+    let _ = std.hot.try_box_put<View>(h, move v)
+}
+
+@export("crawl_frame")
+pub fn crawl_frame(h: u64, dt: f32) needs { Canvas } {
+    let .Some(v) = std.hot.try_box_take<View>(h) else { return }
+    v.anim += dt
+    crawl.game.fade(mut v.game, dt)
+    ease(mut v, dt)
+    for s in v.game.sounds { Canvas.sound(sound_id(s)) }
+    v.game.sounds.clear()
+    rect(0.0, 0.0, W, H, BG, 1.0)
+    draw_scene(v)
+    draw_hud(v)
+    let _ = std.hot.try_box_put<View>(h, move v)
+}
+
+/// The page asks, so that a click low on the title opens About.
+@export("crawl_on_title")
+pub fn crawl_on_title(h: u64) -> u32 {
+    let .Some(v) = std.hot.try_box_take<View>(h) else { return 0 }
+    let on: u32 = if v.game.phase is .Title { 1 } else { 0 }
+    let _ = std.hot.try_box_put<View>(h, move v)
+    on
+}
+
+/// QA: puts one thing in the cell ahead to look at. 0-3 monsters, 4-8 items (declaration order), 9 the
+/// stairs, 10 the Master Tape; the key is held when `key` is not 0.
+@export("crawl_qa_show")
+pub fn crawl_qa_show(h: u64, what: u32, key: u32) {
+    let .Some(v) = std.hot.try_box_take<View>(h) else { return }
+    let (x, z) = crawl.game.faced(v.game)
+    v.game.phase = .Play
+    v.game.floor = if what == 10 { crawl.game.FLOORS } else { 1 }
+    v.game.has_key = key != 0
+    v.game.mobs = []
+    v.game.items = []
+    if what >= 9 {
+        v.game.sx = x
+        v.game.sz = z
+    } else if what >= 4 {
+        let thing: crawl.game.Thing = match what { 4 => .Potion, 5 => .Sword, 6 => .Shield, 7 => .Gold, _ => .Key }
+        v.game.items.push(crawl.game.Item { x, z, thing })
+    } else {
+        let kind: crawl.game.Kind = match what { 0 => .Rat, 1 => .Blob, 2 => .Ghost, _ => .Golem }
+        v.game.mobs.push(crawl.game.Mob { x, z, kind, hp: kind.max_hp() })
+    }
+    let _ = std.hot.try_box_put<View>(h, move v)
+}
+
+fn sound_id(s: crawl.game.Sound) -> u32 {
+    match s {
+        .Step => 0, .Bump => 1, .Hit => 2, .Hurt => 3, .Kill => 4, .Pick => 5,
+        .Drink => 6, .Key => 7, .Stairs => 8, .Level => 9, .Die => 10, .Win => 11,
+    }
+}

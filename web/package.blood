@@ -1,0 +1,11 @@
+/// --allow-undefined leaves the cv_* canvas calls for page/index.html to supply. It is a wasm-only
+/// linker flag, which is why the tested rules live in a package without it.
+Package {
+    name: "crawl.web"
+    caps: []
+    deps: [Dep { name: "crawl.game" }]
+    ffi: Ffi {
+        symbols: ["cv_*", "crawl_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

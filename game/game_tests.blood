@@ -1,0 +1,140 @@
+namespace crawl.game
+
+test "every floor can be finished" (seed: u64) {
+    for k in 0..25u64 {
+        let g = new_game(seed * 1000 + k)
+        for f in 1..=FLOORS {
+            let dist = distances(g, g.px, g.pz)
+            assert g.sx != 0
+            assert dist[at(g.sx, g.sz)] != FAR
+            let keys: u64 = 0
+            for it in g.items {
+                assert is_open(g, it.x, it.z)
+                assert dist[at(it.x, it.z)] != FAR
+                assert !(it.x == g.sx && it.z == g.sz)
+                if it.thing is .Key { keys += 1 }
+            }
+            assert keys == 1
+            for m in g.mobs { assert dist[at(m.x, m.z)] >= 4 }
+            if f < FLOORS {
+                g.floor += 1
+                make_floor(mut g)
+            }
+        }
+    }
+}
+
+/// A plain player: fights what is next to it, drinks when low, gathers everything, then goes down.
+fn bot_step(mut g: Game) {
+    for d in 0..4u64 {
+        if mob_at(g, g.px + dir_x(d), g.pz + dir_z(d)).is_some() {
+            if g.hp <= 9 && g.potions > 0 { press(mut g, .Drink); return }
+            while g.facing != d { press(mut g, .TurnRight) }
+            press(mut g, .Action)
+            return
+        }
+    }
+    if g.hp + POTION_HEAL <= g.max_hp && g.potions > 0 { press(mut g, .Drink); return }
+    let here = distances(g, g.px, g.pz)
+    let tx = g.sx
+    let tz = g.sz
+    let best: u64 = FAR
+    for it in g.items {
+        if here[at(it.x, it.z)] < best { best = here[at(it.x, it.z)]; tx = it.x; tz = it.z }
+    }
+    let back = distances_to(g, tx, tz)
+    for d in 0..4u64 {
+        let nx = g.px + dir_x(d)
+        let nz = g.pz + dir_z(d)
+        // The locked stairs are no short cut to something beyond them.
+        let shut = nx == g.sx && nz == g.sz && !(tx == g.sx && tz == g.sz)
+        if is_open(g, nx, nz) && !shut && back[at(nx, nz)] < back[at(g.px, g.pz)] {
+            while g.facing != d { press(mut g, .TurnRight) }
+            press(mut g, .Forward)
+            return
+        }
+    }
+}
+
+/// distances() will not leave the stairs, so when they are the goal walk out from beside them.
+fn distances_to(g: Game, x: i64, z: i64) -> Vec<u64> {
+    if !(x == g.sx && z == g.sz) { return distances(g, x, z) }
+    let here = distances(g, g.px, g.pz)
+    let bx = x
+    let bz = z
+    for d in 0..4u64 {
+        let nx = x + dir_x(d)
+        let nz = z + dir_z(d)
+        if is_open(g, nx, nz) && here[at(nx, nz)] < here[at(bx, bz)] { bx = nx; bz = nz }
+    }
+    let out = distances(g, bx, bz)
+    for i in 0..out.len() { if out[i] != FAR { out[i] += 1 } }
+    out[at(x, z)] = 0
+    out
+}
+
+pub fn bot_run(seed: u64) -> Game {
+    let g = new_game(seed)
+    press(mut g, .Action)
+    let n: u64 = 0
+    while g.phase is .Play && n < 5000 { bot_step(mut g); n += 1 }
+    g
+}
+
+test "whole runs end, and are neither hopeless nor a walkover" {
+    let won: u64 = 0
+    let floors: u64 = 0
+    let turns: u64 = 0
+    for seed in 0..200u64 {
+        let g = bot_run(seed)
+        assert g.phase is .Won | .Dead
+        if g.phase is .Won { won += 1 }
+        floors += g.floor
+        turns += g.turns
+    }
+    dbg("$won of 200 won; $floors floors and $turns turns in all")
+    assert won >= 60
+    assert won <= 150
+}
+
+test "the grate stays shut without the key" {
+    let g = new_game(3)
+    press(mut g, .Action)
+    g.mobs = []
+    g.items = []
+    for _ in 0..200u64 { bot_step(mut g) }
+    assert g.floor == 1
+    assert distances(g, g.px, g.pz)[at(g.sx, g.sz)] == 1
+    g.has_key = true
+    bot_step(mut g)
+    assert g.floor == 2
+    assert !g.has_key
+}
+
+test "dying and starting again" {
+    let g = new_game(3)
+    press(mut g, .Action)
+    g.hp = 1
+    bite(mut g, .Rat)
+    assert g.phase is .Dead
+    press(mut g, .Action) // still mashing
+    assert g.phase is .Dead
+    fade(mut g, LINGER)
+    press(mut g, .Forward)
+    assert g.phase is .Dead
+    press(mut g, .Action)
+    assert g.phase is .Title
+    assert g.hp == 20
+}
+
+test "potions heal, and are not wasted" {
+    let g = new_game(3)
+    press(mut g, .Action)
+    g.mobs = []
+    press(mut g, .Drink)
+    assert g.potions == 1
+    g.hp = 5
+    press(mut g, .Drink)
+    assert g.hp == 5 + POTION_HEAL
+    assert g.potions == 0
+}
