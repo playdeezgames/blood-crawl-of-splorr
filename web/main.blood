@@ -73,6 +73,10 @@ fn to_cam(c: Cam, p: V3) -> V3 {
     v3(dx * c.cos + dz * c.sin, dy * c.pcos + ahead * c.psin, ahead * c.pcos - dy * c.psin)
 }
 
+fn sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+
+fn cross(a: V3, b: V3) -> V3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+
 fn lerp(a: V3, b: V3, t: f32) -> V3 { v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) }
 
 /// Outlines dim with distance, so a long corridor reads as deep.
@@ -148,7 +152,11 @@ fn block(c: Cam, b: Block, fill: u32, rgb: u32) needs { Canvas } {
         let fx = (q[0].x + q[1].x + q[2].x + q[3].x) / 4.0
         let fy = (q[0].y + q[1].y + q[2].y + q[3].y) / 4.0
         let fz = (q[0].z + q[1].z + q[2].z + q[3].z) / 4.0
-        if (fx - mid.x) * fx + (fy - mid.y) * fy + (fz - mid.z) * fz < 0.0 { cam_poly(q, fill, 1.0, rgb) }
+        // The face's own normal, not the way from the middle to it: a tapered block's sides lean.
+        let n = cross(sub(q[2], q[0]), sub(q[3], q[1]))
+        let out = n.x * (fx - mid.x) + n.y * (fy - mid.y) + n.z * (fz - mid.z)
+        let toward_us = n.x * fx + n.y * fy + n.z * fz
+        if out * toward_us < 0.0 { cam_poly(q, fill, 1.0, rgb) }
     }
 }
 
