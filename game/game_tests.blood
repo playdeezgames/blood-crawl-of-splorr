@@ -97,6 +97,19 @@ test "whole runs end, and are neither hopeless nor a walkover" {
     assert won <= 150
 }
 
+test "the stairs are drawn for somebody arriving from an open cell" {
+    let one_way: u64 = 0
+    for seed in 0..200u64 {
+        let g = new_game(seed)
+        let d = stairs_arrival(g)
+        assert is_open(g, g.sx - dir_x(d), g.sz - dir_z(d))
+        let ways: u64 = 0
+        for e in 0..4u64 { if is_open(g, g.sx + dir_x(e), g.sz + dir_z(e)) { ways += 1 } }
+        if ways == 1 { one_way += 1 }
+    }
+    let _ = dbg("$one_way of 200 stairwells have one way in")
+}
+
 test "the grate stays shut without the key" {
     let g = new_game(3)
     press(mut g, .Action)

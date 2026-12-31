@@ -77,6 +77,8 @@ fn sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
 
 fn cross(a: V3, b: V3) -> V3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
 
+fn dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
 fn lerp(a: V3, b: V3, t: f32) -> V3 { v3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) }
 
 /// Outlines dim with distance, so a long corridor reads as deep.
@@ -92,7 +94,7 @@ fn fade(rgb: u32, k: f32, shift: u32) -> u32 {
     (from + (to - from) * k).to_u32() << shift
 }
 
-/// Draws a camera-space polygon of up to 8 points, clipped to the near plane.
+/// Draws a camera-space polygon of up to 15 points, clipped to the near plane.
 fn cam_poly(pts: [V3], fill: u32, alpha: f32, rgb: u32) needs { Canvas } {
     let flat: [f32; 32] = [0.0; 32]
     let n: u64 = 0
@@ -199,9 +201,7 @@ fn draw_cell(v: View, c: Cam, cx: i64, cz: i64) needs { Canvas } {
     let x = cx.to_f32()
     let z = cz.to_f32()
     let stairs = cx == g.sx && cz == g.sz
-    if !(stairs && !crawl.game.last_floor(g)) {
-        quad(c, v3(x, 0.0, z), v3(x + 1.0, 0.0, z), v3(x + 1.0, 0.0, z + 1.0), v3(x, 0.0, z + 1.0), BG, 1.0, FLOOR_LINE)
-    }
+    quad(c, v3(x, 0.0, z), v3(x + 1.0, 0.0, z), v3(x + 1.0, 0.0, z + 1.0), v3(x, 0.0, z + 1.0), BG, 1.0, FLOOR_LINE)
     // Walls are one-sided: only the ones facing the camera.
     if !crawl.game.is_open(g, cx, cz - 1) && c.z > z { wall(c, x, z, x + 1.0, z) }
     if !crawl.game.is_open(g, cx, cz + 1) && c.z < z + 1.0 { wall(c, x, z + 1.0, x + 1.0, z + 1.0) }
@@ -220,20 +220,94 @@ fn wall(c: Cam, x0: f32, z0: f32, x1: f32, z1: f32) needs { Canvas } {
     for y in [0.4f32, 0.8, 1.2] { world_line(c, v3(x0, y, z0), v3(x1, y, z1), COURSE) }
 }
 
-/// A stairwell: square steps going down into the floor, with an amber grate over it until the key.
+/// A camera-space polygon seen through a four-cornered hole: cut by the planes through the eye and each edge.
+fn hole_poly(hole: [V3; 4], pts: [V3; 4], fill: u32, rgb: u32) needs { Canvas } {
+    let mid = lerp(lerp(hole[0], hole[2], 0.5), lerp(hole[1], hole[3], 0.5), 0.5)
+    let cur: [V3; 16] = [v3(0.0, 0.0, 0.0); 16]
+    let n: u64 = 4
+    for i in 0..4u64 { cur[i] = pts[i] }
+    for e in 0..4u64 {
+        let m = cross(hole[e], hole[(e + 1) % 4])
+        let side: f32 = if dot(m, mid) < 0.0 { -1.0 } else { 1.0 }
+        let next: [V3; 16] = [v3(0.0, 0.0, 0.0); 16]
+        let k: u64 = 0
+        for i in 0..n {
+            let a = cur[i]
+            let b = cur[(i + 1) % n]
+            let da = dot(m, a) * side
+            let db = dot(m, b) * side
+            if da >= 0.0 {
+                next[k] = a
+                k += 1
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                next[k] = lerp(a, b, da / (da - db))
+                k += 1
+            }
+        }
+        cur = next
+        n = k
+        if n < 3 { return }
+    }
+    cam_poly(cur[0..n], fill, 1.0, rgb)
+}
+
+/// The middle of the stairs' cell and the way the flight goes down.
+@derive(Copy)
+pub struct Well { x: f32, z: f32, dx: f32, dz: f32 }
+
+/// A place in the well: `along` runs down the flight from the cell's near edge, `across` from its middle.
+fn spot(w: Well, across: f32, y: f32, along: f32) -> V3 {
+    v3(w.x + w.dx * (along - 0.5) - w.dz * across, y, w.z + w.dz * (along - 0.5) + w.dx * across)
+}
+
+/// A flight of steps going down through the floor, with a handrail, barred in amber until the key. It runs
+/// from left to right for somebody arriving: seen end on, the steps hide each other and it is only a pit.
 fn draw_stairs(v: View, c: Cam, x: f32, z: f32) needs { Canvas } {
-    for i in 0..5u64 {
-        let k = i.to_f32()
-        let a = 0.08 + k * 0.07
-        let y = -k * 0.1
-        quad(c, v3(x + a, y, z + a), v3(x + 1.0 - a, y, z + a), v3(x + 1.0 - a, y, z + 1.0 - a), v3(x + a, y, z + 1.0 - a), BG, 1.0, PINK)
+    let f = crawl.game.stairs_arrival(v.game) + 1
+    let dx = crawl.game.dir_x(f).to_f32()
+    let dz = crawl.game.dir_z(f).to_f32()
+    let w = Well { x: x + 0.5, z: z + 0.5, dx, dz }
+    let half: f32 = 0.36
+    let top: f32 = 0.06
+    let run: f32 = 0.147
+    let drop: f32 = 0.065
+    let end = top + run * 6.0
+    let deep = -drop * 7.0
+    let hole: [V3; 4] = [to_cam(c, spot(w, -half, 0.0, top)), to_cam(c, spot(w, half, 0.0, top)), to_cam(c, spot(w, half, 0.0, end)), to_cam(c, spot(w, -half, 0.0, end))]
+    cam_poly(hole, BG, 1.0, PINK)
+    // The well's walls, only the ones facing the camera.
+    let ahead = (c.x - x - 0.5) * dx + (c.z - z - 0.5) * dz + 0.5
+    let over = -(c.x - x - 0.5) * dz + (c.z - z - 0.5) * dx
+    if ahead < end { hole_poly(hole, [hole[3], hole[2], to_cam(c, spot(w, half, deep, end)), to_cam(c, spot(w, -half, deep, end))], BG, PINK) }
+    for s in [-half, half] {
+        if (s < 0.0 && over > s) || (s > 0.0 && over < s) {
+            hole_poly(hole, [to_cam(c, spot(w, s, 0.0, top)), to_cam(c, spot(w, s, 0.0, end)), to_cam(c, spot(w, s, deep, end)), to_cam(c, spot(w, s, deep, top))], BG, PINK)
+        }
     }
-    if v.game.has_key { return }
-    for i in 0..5u64 {
-        let t = 0.1 + i.to_f32() * 0.2
-        world_line(c, v3(x + t, 0.02, z + 0.08), v3(x + t, 0.02, z + 0.92), AMBER)
-        world_line(c, v3(x + 0.08, 0.02, z + t), v3(x + 0.92, 0.02, z + t), AMBER)
+    // Steps, far to near, each darker than the one above it.
+    for i in 0..6u64 {
+        let k = (if ahead < 0.5 { 5 - i } else { i }).to_f32()
+        let y = -drop * (k + 1.0)
+        let a = top + run * k
+        let fill = fade(0x6a2f60, 1.0 - k * 0.16, 16) | fade(0x6a2f60, 1.0 - k * 0.16, 8) | fade(0x6a2f60, 1.0 - k * 0.16, 0)
+        let riser: [V3; 4] = [to_cam(c, spot(w, -half, y, a)), to_cam(c, spot(w, half, y, a)), to_cam(c, spot(w, half, y + drop, a)), to_cam(c, spot(w, -half, y + drop, a))]
+        if ahead > a { hole_poly(hole, riser, BG, PINK) }
+        hole_poly(hole, [to_cam(c, spot(w, -half, y, a)), to_cam(c, spot(w, half, y, a)), to_cam(c, spot(w, half, y, a + run)), to_cam(c, spot(w, -half, y, a + run))], fill, PINK)
     }
+    // Bars run down the flight, so the steps still show between them.
+    if !v.game.has_key {
+        for i in 0..5u64 {
+            let o = -half + half * 0.5 * i.to_f32()
+            world_line(c, spot(w, o, 0.02, top), spot(w, o, 0.02, end), AMBER)
+        }
+        for a in [top, (top + end) / 2.0, end] { world_line(c, spot(w, -half, 0.02, a), spot(w, half, 0.02, a), AMBER) }
+    }
+    // The handrail, on the far side.
+    let r = -half - 0.04
+    world_line(c, spot(w, r, 0.0, top), spot(w, r, 0.46, top), PINK)
+    world_line(c, spot(w, r, 0.0, 0.5), spot(w, r, 0.27, 0.5), PINK)
+    world_line(c, spot(w, r, 0.46, top), spot(w, r, 0.06, end), PINK)
 }
 
 /// The quest: the Master Tape on a plinth, in Bootlegger's master orange.
@@ -265,13 +339,37 @@ fn draw_item(v: View, c: Cam, thing: crawl.game.Thing, x: f32, z: f32) needs { C
             block(c, Block { x: x + 0.09, z: z + 0.04, y0: 0.0, y1: 0.06, w0: 0.16, w1: 0.12, yaw: 1.0 }, 0x4a3c18, AMBER)
             block(c, Block { x, z, y0: 0.06, y1: 0.12, w0: 0.16, w1: 0.12, yaw: 0.7 }, 0x4a3c18, AMBER)
         }
-        .Key => {
-            let y = 0.3 + std.f32.sin(v.anim * 3.0) * 0.04
-            block(c, Block { x, z, y0: y, y1: y + 0.26, w0: 0.05, w1: 0.05, yaw }, 0x4a3c18, AMBER)
-            block(c, Block { x, z, y0: y + 0.26, y1: y + 0.44, w0: 0.18, w1: 0.18, yaw, d: 0.3 }, 0x4a3c18, AMBER)
-            block(c, Block { x, z, y0: y, y1: y + 0.08, w0: 0.16, w1: 0.16, yaw, d: 0.3 }, 0x4a3c18, AMBER)
-        }
+        .Key => draw_key(v, c, x, z),
     }
+}
+
+/// An old door key hanging bow up: a ring with a hole through it, a shaft, and two teeth on one side.
+/// It swings instead of spinning, so it is never seen edge on.
+fn draw_key(v: View, c: Cam, x: f32, z: f32) needs { Canvas } {
+    let gold: u32 = 0x4a3c18
+    let y = 0.18 + std.f32.sin(v.anim * 3.0) * 0.03
+    let yaw = std.f32.atan2(z - c.z, x - c.x) - std.f32.PI / 2.0 + std.f32.sin(v.anim * 1.6) * 0.6
+    let (s, k) = std.f32.sin_cos(yaw)
+    for t in 0..2u64 {
+        let up: f32 = if t == 0 { 0.0 } else { 0.09 }
+        let long: f32 = if t == 0 { 0.13 } else { 0.09 }
+        let o = 0.02 + long / 2.0
+        block(c, Block { x: x + k * o, z: z + s * o, y0: y + up, y1: y + up + 0.05, w0: long, w1: long, yaw, d: 0.045 / long }, gold, AMBER)
+    }
+    block(c, Block { x, z, y0: y - 0.02, y1: y + 0.3, w0: 0.05, w1: 0.05, yaw }, gold, AMBER)
+    ring(c, v3(x - s * 0.022, y + 0.39, z + k * 0.022), s, k, 0.12, gold)
+    ring(c, v3(x + s * 0.022, y + 0.39, z - k * 0.022), s, k, 0.12, gold)
+    ring(c, v3(x + s * 0.022, y + 0.39, z - k * 0.022), s, k, 0.06, BG)
+}
+
+/// An upright eight-sided disc, turned by the yaw whose sine and cosine are s and k.
+fn ring(c: Cam, m: V3, s: f32, k: f32, r: f32, fill: u32) needs { Canvas } {
+    let pts: [V3; 8] = [v3(0.0, 0.0, 0.0); 8]
+    for i in 0..8u64 {
+        let (up, across) = std.f32.sin_cos((i.to_f32() + 0.5) * std.f32.PI / 4.0)
+        pts[i] = to_cam(c, v3(m.x + k * across * r, m.y + up * r, m.z + s * across * r))
+    }
+    cam_poly(pts, fill, 1.0, AMBER)
 }
 
 fn draw_mob(v: View, c: Cam, m: crawl.game.Mob, x: f32, z: f32) needs { Canvas } {

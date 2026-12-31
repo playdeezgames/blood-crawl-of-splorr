@@ -108,6 +108,22 @@ pub fn distances(g: Game, x: i64, z: i64) -> Vec<u64> {
     dist
 }
 
+/// The way somebody faces on reaching the stairs by the shortest way from the start.
+pub fn stairs_arrival(g: Game) -> u64 {
+    let dist = distances(g, 1, 1)
+    let best: u64 = FAR
+    let facing: u64 = 0
+    for d in 0..4u64 {
+        let x = g.sx - dir_x(d)
+        let z = g.sz - dir_z(d)
+        if is_open(g, x, z) && dist[at(x, z)] < best {
+            best = dist[at(x, z)]
+            facing = d
+        }
+    }
+    facing
+}
+
 // --- Monsters ---------------------------------------------------------------------------------
 
 pub fn Kind.name(k: Kind) -> str {
